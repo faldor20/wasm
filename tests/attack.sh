@@ -13,7 +13,7 @@ from=${1:-0} count=${2:-250} out=$PWD/build/attack failed=0
 rm -rf "$out"; mkdir -p "$out"/{made,wat,source}
 cp -r wasm native fuzz "$out/source/"
 rm -f "$out"/source/*/*_tests.blood
-echo 'Workspace { members: ["wasm", "native", "fuzz"], toolchain: "0.0.25" }' >"$out/source/workspace.blood"
+echo 'Workspace { members: ["wasm", "native", "fuzz"], toolchain: "0.0.26" }' >"$out/source/workspace.blood"
 sed -i.bak 's/^priv const CHECKED: bool = false$/priv const CHECKED: bool = true/' "$out/source/wasm/arm64.blood"
 grep -q '^priv const CHECKED: bool = true$' "$out/source/wasm/arm64.blood"
 "$blood" build fuzz.main ${TARGET:+--target "$TARGET"} -o "$out/fuzz" & a=$!
