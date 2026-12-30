@@ -59,7 +59,8 @@ pub fn run_module(move compiled: wasm.Module, o: Options, until: u64, native: (u
 }
 /// The same for a program that another thread can stop, by storing true in `stop`. It then ends with a `Trap` that says "it was
 /// stopped": mostly within 10 ms, also when it sleeps or waits for `Options.stdin` or a pipe, and within about 100 when it
-/// has very long code without a branch. A call of the caller's Stdio, or of the system for a file, is not interrupted.
+/// has very long code without a branch. A single call of the caller's Stdio, or of the system for a file, is not
+/// interrupted: each has 4 MiB at most.
 pub fn run_stoppable(move compiled: wasm.Module, o: Options, until: u64, stop: std.sync.Atomic<bool>, native: (u32, mut [u64], mut [u64], mut [u8], mut [u64], mut [u64]) -> bool from { native }) -> End needs { std.os.Libc, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { wasm.Bad, std.sys.IoError } {
     run_any(move compiled, o, until, true, stop, native)?
 }

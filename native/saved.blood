@@ -131,28 +131,43 @@ priv fn push_number(mut out: Vec<u8>, x: u64) {
 /// the generators, or if the system refuses the memory: then use `compile`.
 pub fn load(file: [u8], m: wasm.Module, saved: [u8]) -> Option<Code> needs { Machine } {
     let .Some(t) = this_machine() else { return .None }
-    load_as(m, t, key_of(file, t), saved)
+    if load_as(m, t, key_of(file, t), saved) is .Ready(code) { .Some(move code) } else { .None }
+}
+priv enum Loaded {
+    Ready(Code)
+    /// The bytes are damaged, or for something else.
+    Wrong
+    /// The system doesn't give executable memory: other bytes won't help.
+    Refused
+}
+/// Whether the system gives executable memory. Some only refuse when it is sealed.
+priv fn allowed() -> bool needs { Machine } {
+    let at = Machine.map(PAGE)
+    if at == 0 { return false }
+    defer Machine.unmap(at, PAGE)
+    Machine.seal(at, PAGE) == 0
 }
 /// `t` has to be what this machine can run.
-priv fn load_as(m: wasm.Module, t: Target, key: [u8; 32], saved: [u8]) -> Option<Code> needs { Machine } {
-    if saved.len < HEADER || !std.bytes.starts_with(saved, std.bytes.of_str(MAGIC)) { return .None }
-    if std.bytes.load_u32_le(saved, 8) != FORMAT || std.bytes.load_u32_le(saved, 12) != processor_of(t) { return .None }
-    if !std.bytes.eq(saved[AT_KEY..AT_SUM], key) { return .None }
-    if std.hash.xxh64(saved[AT_SIZE..], 0) != std.bytes.load_u64_le(saved, AT_SUM) { return .None }
+priv fn load_as(m: wasm.Module, t: Target, key: [u8; 32], saved: [u8]) -> Loaded needs { Machine } {
+    if saved.len < HEADER || !std.bytes.starts_with(saved, std.bytes.of_str(MAGIC)) { return .Wrong }
+    if std.bytes.load_u32_le(saved, 8) != FORMAT || std.bytes.load_u32_le(saved, 12) != processor_of(t) { return .Wrong }
+    if !std.bytes.eq(saved[AT_KEY..AT_SUM], key) { return .Wrong }
+    if std.hash.xxh64(saved[AT_SIZE..], 0) != std.bytes.load_u64_le(saved, AT_SUM) { return .Wrong }
 
     let code = std.bytes.load_u64_le(saved, AT_SIZE)
     let entry = std.bytes.load_u64_le(saved, AT_ENTRY)
     let place_bytes = std.bytes.load_u64_le(saved, AT_PLACE_BYTES)
     // The machine code uses these two without a check of its own.
     let count = m.code.len() + 1
-    if std.bytes.load_u64_le(saved, AT_PLACES) != count || std.bytes.load_u64_le(saved, AT_FUNCS) != m.funcs.len() { return .None }
-    if code > wasm.MOST_CODE * 4 || place_bytes > saved.len || saved.len != HEADER + code + m.funcs.len() * 8 + place_bytes { return .None }
-    if !starts(t, code, entry) { return .None }
+    if std.bytes.load_u64_le(saved, AT_PLACES) != count || std.bytes.load_u64_le(saved, AT_FUNCS) != m.funcs.len() { return .Wrong }
+    if code > wasm.MOST_CODE * 4 || place_bytes > saved.len || saved.len != HEADER + code + m.funcs.len() * 8 + place_bytes { return .Wrong }
+    if !starts(t, code, entry) { return .Wrong }
 
     let funcs: Vec<u64> = Vec.with_capacity(m.funcs.len())
     for i in 0..m.funcs.len() {
         let f = std.bytes.load_u64_le(saved, HEADER + code + i * 8)
-        if !starts(t, code, f >> 32) { return .None }
+        // The machine code compares the lower half with the type that a call_indirect expects.
+        if f & 0xffff_ffff != m.same[m.funcs[i]].to_u64() || !starts(t, code, f >> 32) { return .Wrong }
         funcs.push(f)
     }
     let places = Vec.filled<u32>(count, 0)
@@ -160,25 +175,25 @@ priv fn load_as(m: wasm.Module, t: Target, key: [u8; 32], saved: [u8]) -> Option
     let next: u64 = 0
     let last: u64 = 0
     while !r.is_empty() {
-        let .Some(zeros) = number(mut r) else { return .None }
-        let .Some(by) = number(mut r) else { return .None }
+        let .Some(zeros) = number(mut r) else { return .Wrong }
+        let .Some(by) = number(mut r) else { return .Wrong }
         next += zeros
-        if next >= count || (by & 1 != 0 && by >> 1 > last) { return .None }
+        if next >= count || (by & 1 != 0 && by >> 1 > last) { return .Wrong }
         last = if by & 1 != 0 { last - (by >> 1) } else { last + (by >> 1) }
-        if !starts(t, code, last) { return .None }
+        if !starts(t, code, last) { return .Wrong }
         places[next] = last.to_u32()
         next += 1
     }
 
     let size = pages(code)
     let at = Machine.map(size)
-    if at == 0 { return .None }
+    if at == 0 { return .Refused }
     Machine.copy_bytes(at, saved[HEADER..HEADER + code], code)
     if Machine.seal(at, size) != 0 {
         Machine.unmap(at, size)
-        return .None
+        return .Refused
     }
-    .Some(Code { at, size, entry, places: move places, funcs: move funcs })
+    .Ready(Code { at, size, entry, places: move places, funcs: move funcs })
 }
 /// Whether an instruction can be at x, in so many bytes of code.
 priv fn starts(t: Target, code: u64, x: u64) -> bool { x < code && (t is .X64 { .. } || x & 3 == 0) }
@@ -194,15 +209,20 @@ priv fn number(mut r: std.bytes.Reader) -> Option<u64> {
 }
 
 /// As `compile`, for `m`, which was compiled from `file`, with the machine code that `read` finds under a name, if that can be used. If not, it is made and given to
-/// `write` with the name, which is different for each key.
+/// `write` with the name, which is different for each key. Where the system refuses executable memory, nothing is made.
 pub fn compile_saved(file: [u8], m: wasm.Module, go_on: () -> bool from { go_on }, read: (str) -> Option<Vec<u8>> from { read }, write: (str, [u8]) -> () from { write }) -> Option<Code> needs { Machine } {
     let .Some(t) = this_machine() else { return .None }
     let key = key_of(file, t)
     let name = "${std.enc.hex_32(key)}.wasmcode"
     if read(name) is .Some(old) {
-        if load_as(m, t, key, old) is .Some(code) { return .Some(move code) }
+        match load_as(m, t, key, old) {
+            .Ready(code) => return .Some(move code)
+            .Refused => return .None
+            .Wrong => {}
+        }
     }
+    if !allowed() { return .None }
     let .Some(made) = save_as(m, t, key, go_on) else { return .None }
     write(name, made)
-    load_as(m, t, key, made)
+    if load_as(m, t, key, made) is .Ready(code) { .Some(move code) } else { .None }
 }

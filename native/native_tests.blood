@@ -401,7 +401,7 @@ test "native: machine code that is saved and loaded" {
         for n in [0u64, 8, HEADER - 1, HEADER, saved.len() - 1] { assert load(file, m, saved.view_range(0, n)) is .None }
         // Nor with an offset outside the code or a wrong length, when the checksum is right.
         let code = std.bytes.load_u64_le(saved, AT_SIZE)
-        for (at, x) in [(AT_ENTRY, code), (AT_PLACES, 5u64), (AT_FUNCS, 0u64), (AT_SIZE, code + 1), (AT_SIZE, std.u64.MAX), (AT_PLACE_BYTES, 0u64), (AT_PLACE_BYTES, std.u64.MAX), (HEADER + code, code << 32), (saved.len() - 8, std.u64.MAX)] {
+        for (at, x) in [(AT_ENTRY, code), (AT_PLACES, 5u64), (AT_FUNCS, 0u64), (AT_SIZE, code + 1), (AT_SIZE, std.u64.MAX), (AT_PLACE_BYTES, 0u64), (AT_PLACE_BYTES, std.u64.MAX), (HEADER + code, code << 32), (HEADER + code, std.bytes.load_u64_le(saved, HEADER + code) ^ 1), (saved.len() - 8, std.u64.MAX)] {
             let wrong = saved.clone()
             wrong.put_u64_le(at, x)
             let sum = std.hash.xxh64(wrong.view_range(AT_SIZE, wrong.len()), 0)

@@ -238,18 +238,35 @@ priv fn System.shut(mut s: System, fd: u64) needs { std.os.Libc } {
     if raw >= 0 { close_all([raw]) }
 }
 
+/// Fails when the program has to end: calls that can take long ask this again and again.
+priv fn System.go_on(mut s: System, stop: std.sync.Atomic<bool>) needs { std.sys.Clock } fails { Fault } {
+    if stop.load(.Relaxed) { fail Fault { n: INTR } }
+    if s.until != std.u64.MAX && std.sys.Clock.now() >= s.until {
+        s.late = true
+        fail Fault { n: INTR }
+    }
+}
+/// The same for pass `i` of a loop with short passes: it only looks at every 256th.
+priv fn System.go_on_at(mut s: System, i: u64, stop: std.sync.Atomic<bool>) needs { std.sys.Clock } fails { Fault } { if i & 255 == 255 { s.go_on(stop)? } }
+
+/// The most that is read or written between two looks, in bytes.
+priv const PIECE: u64 = 1 << 22
+
 /// The longest that a wait goes without a look at something else, in nanoseconds.
 priv const SLICE: u64 = 10_000_000
 
 /// Waits until one of these descriptors has something to read, but no longer than `most` nanoseconds or until `stop`.
 /// Which of them do?
-priv fn System.wait_for(s: System, fds: [i32], most: u64, stop: std.sync.Atomic<bool>) -> Vec<bool> needs { std.os.Libc, std.sys.Clock } {
+priv fn System.wait_for(mut s: System, fds: [i32], most: u64, stop: std.sync.Atomic<bool>) -> Vec<bool> needs { std.os.Libc, std.sys.Clock } fails { Fault } {
     let start = std.sys.Clock.now()
     let first = true
     loop {
         // An error counts too: the read then tells of it.
         let has: Vec<bool> = []
-        for fd in fds { has.push(std.os.term_poll(fd, std.os.POLLIN, 0) != 0) }
+        for i in 0..fds.len {
+            s.go_on_at(i, stop)?
+            has.push(std.os.term_poll(fds[i], std.os.POLLIN, 0) != 0)
+        }
         let gone = std.sys.Clock.now() - start
         if has.contains(true) || (gone >= most && !first) || most == 0 || stop.load(.Relaxed) { return has }
         first = false
@@ -279,7 +296,7 @@ priv fn System.wait(mut s: System, raw: i32, stop: std.sync.Atomic<bool>) needs 
     if s.until == std.u64.MAX && !s.stoppable { return }
     let now = std.sys.Clock.now()
     let most = if s.until == std.u64.MAX { std.i64.MAX.to_u64() } else if s.until > now { s.until - now } else { 0 }
-    if !s.wait_for([raw], most, stop)[0] {
+    if !s.wait_for([raw], most, stop)?[0] {
         s.late = !stop.load(.Relaxed)
         fail Fault { n: INTR }
     }
@@ -332,36 +349,58 @@ priv fn System.write(mut s: System, mem: [u8], fd: u64, p: u64, n: u64, at: Opti
 priv fn System.read_all(mut s: System, mut mem: [u8], fd: u64, list: u64, count: u64, at: Option<u64>, out: u64, stop: std.sync.Atomic<bool>) needs { std.os.Libc, std.sys.Stdio, std.sys.Clock } fails { Fault } {
     let total: u64 = 0
     check(mem, out, 4)?
-    for i in 0..count {
+    let i: u64 = 0
+    // How much of buffer i is done.
+    let done: u64 = 0
+    while i < count {
+        s.go_on(stop)?
+        // The program's list may have changed: it can read into it.
         let (p, n) = buffer(mem, list, i)?
-        if n == 0 { continue }
-        let from: Option<u64> = if at is .Some(x) { .Some(offset(x)? + total) } else { .None }
-        // What was read already is the answer when a later buffer fails.
-        let got = match try s.read(mut mem, fd, p, n, from, stop) {
-            .Ok(k) => k
-            .Err(e) => if total > 0 { break } else { fail e }
+        let most = std.num.min(n.saturating_sub(done), PIECE)
+        if most > 0 {
+            let from: Option<u64> = if at is .Some(x) { .Some(offset(x)? + total) } else { .None }
+            // What was read already is the answer when a later buffer fails.
+            let got = match try s.read(mut mem, fd, p + done, most, from, stop) {
+                .Ok(k) => k
+                .Err(e) => if total > 0 { break } else { fail e }
+            }
+            total += got
+            done += got
+            if at is .None { s.files[fd].at += got }
+            // A pipe or terminal that had less than this may have nothing more for now.
+            if got < most || s.files[fd].kind != FILE { break }
         }
-        total += got
-        if at is .None { s.files[fd].at += got }
-        // A pipe or terminal that had less than this may have nothing more for now.
-        if got < n || s.files[fd].kind != FILE { break }
+        if done >= n {
+            i += 1
+            done = 0
+        }
     }
     put32(mut mem, out, total)?
 }
-priv fn System.write_all(mut s: System, mut mem: [u8], fd: u64, list: u64, count: u64, at: Option<u64>, out: u64) needs { std.os.Libc, std.sys.Stdio } fails { Fault } {
+priv fn System.write_all(mut s: System, mut mem: [u8], fd: u64, list: u64, count: u64, at: Option<u64>, out: u64, stop: std.sync.Atomic<bool>) needs { std.os.Libc, std.sys.Stdio, std.sys.Clock } fails { Fault } {
     let total: u64 = 0
     check(mem, out, 4)?
-    for i in 0..count {
+    let i: u64 = 0
+    let done: u64 = 0
+    while i < count {
+        s.go_on(stop)?
         let (p, n) = buffer(mem, list, i)?
-        if n == 0 { continue }
-        let to: Option<u64> = if at is .Some(x) { .Some(offset(x)? + total) } else { .None }
-        let put = match try s.write(mem, fd, p, n, to) {
-            .Ok(k) => k
-            .Err(e) => if total > 0 { break } else { fail e }
+        let most = std.num.min(n - done, PIECE)
+        if most > 0 {
+            let to: Option<u64> = if at is .Some(x) { .Some(offset(x)? + total) } else { .None }
+            let put = match try s.write(mem, fd, p + done, most, to) {
+                .Ok(k) => k
+                .Err(e) => if total > 0 { break } else { fail e }
+            }
+            total += put
+            done += put
+            if at is .None && !s.files[fd].append { s.files[fd].at += put }
+            if put < most { break }
         }
-        total += put
-        if at is .None && !s.files[fd].append { s.files[fd].at += put }
-        if put < n { break }
+        if done == n {
+            i += 1
+            done = 0
+        }
     }
     put32(mut mem, out, total)?
 }
@@ -485,6 +524,7 @@ priv fn System.poll(mut s: System, mut mem: [u8], subs: u64, events: u64, n: u64
     let reads: Vec<u64> = []
     let from: Vec<i32> = []
     for i in 0..n {
+        s.go_on_at(i, stop)?
         let p = subs + i * 48
         let user = get64(mem, p)?
         let kind = mem[p + 8]
@@ -519,7 +559,7 @@ priv fn System.poll(mut s: System, mut mem: [u8], subs: u64, events: u64, n: u64
         clocks.push((user, t))
     }
     if !ready.is_empty() && !reads.is_empty() {
-        let has = s.wait_for(from, 0, stop)
+        let has = s.wait_for(from, 0, stop)?
         for i in 0..reads.len() { if has[i] { ready.push((reads[i], 1, 0)) } }
     }
     if ready.is_empty() {
@@ -531,16 +571,22 @@ priv fn System.poll(mut s: System, mut mem: [u8], subs: u64, events: u64, n: u64
         if reads.is_empty() {
             s.sleep(most, stop)
         } else {
-            let has = s.wait_for(from, most, stop)
+            let has = s.wait_for(from, most, stop)?
             for i in 0..reads.len() { if has[i] { ready.push((reads[i], 1, 0)) } }
         }
         if ready.is_empty() {
             if stop.load(.Relaxed) { fail Fault { n: INTR } }
             s.late = s.until != std.u64.MAX && left < wait
-            for (user, t) in clocks { if t <= wait { ready.push((user, 0, 0)) } }
+            if s.late { fail Fault { n: INTR } }
+            for i in 0..clocks.len() {
+                s.go_on_at(i, stop)?
+                let (user, t) = clocks[i]
+                if t <= wait { ready.push((user, 0, 0)) }
+            }
         }
     }
     for i in 0..ready.len() {
+        s.go_on_at(i, stop)?
         let (user, kind, error) = ready[i]
         let p = events + i * 32
         put64(mut mem, p, user)?
@@ -555,7 +601,8 @@ priv fn time(which: u64) -> u64 needs { std.sys.Clock } { if which == 0 { std.sy
 // ---- the functions ----
 
 /// Runs function `f`, a number of `function`, and returns WASI's error or 0. The arguments' upper halves don't matter
-/// where the function takes an i32. With `s.stoppable`, waits end soon after another thread sets `stop`.
+/// where the function takes an i32. A call ends soon after `stop` is set, a wait only
+/// with `s.stoppable`.
 pub fn System.call(mut s: System, f: u32, mut mem: [u8], given: [u64; 9], stop: std.sync.Atomic<bool>) -> u16 needs { std.os.Libc, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
     let a = given
     for i in 0..PARAMS[f].len() { if PARAMS[f].byte(i) == 'i' { a[i] &= 0xffff_ffff } }
@@ -570,7 +617,7 @@ pub fn System.call(mut s: System, f: u32, mut mem: [u8], given: [u64; 9], stop: 
 priv fn System.answer(mut s: System, name: str, mut mem: [u8], a: [u64], stop: std.sync.Atomic<bool>) needs { std.os.Libc, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { Fault } {
     match name {
         // The two that programs call most.
-        "fd_write" => s.write_all(mut mem, s.file(a[0])?, a[1], a[2], .None, a[3])?
+        "fd_write" => s.write_all(mut mem, s.file(a[0])?, a[1], a[2], .None, a[3], stop)?
         "fd_read" => s.read_all(mut mem, s.file(a[0])?, a[1], a[2], .None, a[3], stop)?
 
         "args_get" => put_list(mut mem, s.args, a[0], a[1])?
@@ -589,6 +636,7 @@ priv fn System.answer(mut s: System, name: str, mut mem: [u8], a: [u64], stop: s
             check(mem, a[0], a[1])?
             let at: u64 = 0
             while at < a[1] {
+                s.go_on(stop)?
                 let n = std.num.min(a[1] - at, 65536)
                 let bytes = std.sys.Random.bytes(n) catch { std.os.Errno { code } => fail Fault { n: of_system(code) } }
                 put(mut mem, a[0] + at, bytes)?
@@ -663,7 +711,7 @@ priv fn System.answer(mut s: System, name: str, mut mem: [u8], a: [u64], stop: s
             on_file(s.files[fd].fd) { mut f => try std.os.futimens(f.borrow().raw_fd(), t) }?
         }
         "fd_pread" => s.read_all(mut mem, s.seekable(a[0])?, a[1], a[2], .Some(a[3]), a[4], stop)?
-        "fd_pwrite" => s.write_all(mut mem, s.seekable(a[0])?, a[1], a[2], .Some(a[3]), a[4])?
+        "fd_pwrite" => s.write_all(mut mem, s.seekable(a[0])?, a[1], a[2], .Some(a[3]), a[4], stop)?
         "fd_prestat_get" => {
             let .Some(g) = s.files[s.entry(a[0])?].given else { fail Fault { n: BADF } }
             put64(mut mem, a[1], g.len() << 32)?

@@ -85,3 +85,89 @@ test "wasi: paths stay in the folder" {
         close_all([d])
     }
 }
+
+/// A system whose clock says how many pieces of work were done. The first one sets `stop`, like another thread, if `stops`.
+layer Pieces(stop: std.sync.Shared<std.sync.Atomic<bool>>, stops: bool): std.sys.Stdio, std.sys.Random, std.sys.Clock {
+    let done: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0)
+    fn read_in(mut _into: std.bytes.Bytes) -> u64 { 0 }
+    fn read_in_max(mut _into: std.bytes.Bytes, _most: u64) -> u64 { 0 }
+    fn write_out(_bytes: [u8]) { piece(done, stop, stops) }
+    fn write_err_bytes(_bytes: [u8]) {}
+    fn eprintln(_s: str) {}
+    fn is_tty(_fd: i32) -> bool { false }
+    fn bytes(n: u64) -> Vec<u8> {
+        piece(done, stop, stops)
+        Vec.zeroed_u8(n)
+    }
+    fn now() -> u64 { done.with { x => x.load(.Relaxed) } }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 { 0 }
+    fn sleep(_d: std.time.Duration) {}
+}
+fn piece(done: std.sync.Shared<std.sync.Atomic<u64>>, stop: std.sync.Shared<std.sync.Atomic<bool>>, stops: bool) {
+    let _ = done.with { x => x.fetch_add(1, .Relaxed) }
+    if stops { stop.with { x => x.store(true, .Relaxed) } }
+}
+
+test "wasi: a long call ends when the program is stopped or its time is up" {
+    for stops in [false, true] {
+        // A list of 1000 buffers with a byte each, one buffer of 16 MiB, and as many random bytes.
+        let cases: [(str, [u64; 9]); 3] = [
+            ("fd_write", [1, 0, 1000, 8000, 0, 0, 0, 0, 0])
+            ("fd_write", [1, 8008, 1, 8000, 0, 0, 0, 0, 0])
+            ("random_get", [0, 1 << 24, 0, 0, 0, 0, 0, 0, 0])
+        ]
+        for (name, a) in cases {
+            let stop = std.sync.Shared.new_atomic<bool>(false)
+            defer std.sync.Shared.release_atomic(move stop)
+            provide { std.os.Libc, Pieces(stop, stops) } {
+                let sys = System.new([], [], [])?
+                defer sys.close()
+                if !stops { sys.until = 1 }
+                let mem = Vec.zeroed_u8(1 << 24)
+                for i in 0..1000u64 { mem.put_u32_le(i * 8 + 4, 1) }
+                mem.put_u32_le(8012, 1 << 24)
+                let .Some(f) = number_of(name) else { assert false }
+                let error = stop.with { x => sys.call(f, mut mem, a, x) }
+                assert error == INTR && sys.late == !stops
+                assert std.sys.Clock.now() == 1
+            }
+        }
+    }
+}
+fn number_of(name: str) -> Option<u32> {
+    for i in 0..NAMES.len() { if NAMES[i] == name { return .Some(i.to_u32()) } }
+    .None
+}
+
+test "wasi: a buffer that is read and written in pieces" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("wasi")?
+        let top = t.path().clone()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let sys = System.new([], [], [Folder { path: top, name: "/" }])?
+        defer sys.close()
+        let .Some(open) = number_of("path_open") else { assert false }
+        let .Some(write) = number_of("fd_write") else { assert false }
+        let .Some(read) = number_of("fd_pread") else { assert false }
+        let stop = std.sync.Atomic.new(false)
+        let size: u64 = PIECE * 2 + 5
+        // Two buffers, an empty one and one of `size`, and the file's name.
+        let mem = Vec.zeroed_u8(4096 + size)
+        mem.put_u32_le(8, 4096)
+        mem.put_u32_le(12, size.to_u32())
+        mem[16] = 102 // f
+        for i in 0..size { mem[4096 + i] = (i % 251).to_u8() }
+        assert sys.call(open, mut mem, [3, 0, 16, 1, 1, CAN_READ | CAN_WRITE, 0, 0, 32], stop) == 0
+        let fd = std.bytes.load_u32_le(mem, 32).to_u64()
+        assert sys.call(write, mut mem, [fd, 0, 2, 36, 0, 0, 0, 0, 0], stop) == 0
+        assert std.bytes.load_u32_le(mem, 36).to_u64() == size && sys.files[fd].at == size
+        for i in 0..size { mem[4096 + i] = 0 }
+        // From 3 on, so that the file ends before the buffer.
+        assert sys.call(read, mut mem, [fd, 0, 2, 3, 36, 0, 0, 0, 0], stop) == 0
+        assert std.bytes.load_u32_le(mem, 36).to_u64() == size - 3
+        let wrong: u64 = 0
+        for i in 0..size - 3 { if mem[4096 + i] != ((i + 3) % 251).to_u8() { wrong += 1 } }
+        assert wrong == 0
+    }
+}
