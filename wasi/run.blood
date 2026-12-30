@@ -12,6 +12,12 @@ pub struct Options {
     pub memory: u64 = 4_294_967_296
     /// How long it may run, in nanoseconds.
     pub time: Option<u64> = .None
+    /// The descriptor that the caller's `std.sys.Stdio` reads from: 0 for `std.sys.Host`. A program that waits for input is
+    /// then stopped when its time is up or it is told to, and `poll_oneoff` knows whether there is any.
+    ///
+    /// Without it no descriptor is touched, and standard input always counts as ready. A caller whose `read_in_max` waits
+    /// has to end that itself, for example with the end of the input, as the program is only stopped after it returns.
+    pub stdin: Option<i32> = .None
 }
 
 /// How a program ended.
@@ -49,6 +55,15 @@ pub fn load(file: [u8], until: u64) -> Option<wasm.Module> needs { std.sys.Clock
 }
 /// Runs a module of `load`. `native` is what `wasm.Store.run_with` takes: it may run the module as machine code.
 pub fn run_module(move compiled: wasm.Module, o: Options, until: u64, native: (u32, mut [u64], mut [u64], mut [u8], mut [u64], mut [u64]) -> bool from { native }) -> End needs { std.os.Libc, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { wasm.Bad, std.sys.IoError } {
+    run_any(move compiled, o, until, false, std.sync.Atomic.new(false), native)?
+}
+/// The same for a program that another thread can stop, by storing true in `stop`. It then ends with a `Trap` that says "it was
+/// stopped": mostly within 10 ms, also when it sleeps or waits for `Options.stdin` or a pipe, and within about 100 when it
+/// has very long code without a branch. A call of the caller's Stdio, or of the system for a file, is not interrupted.
+pub fn run_stoppable(move compiled: wasm.Module, o: Options, until: u64, stop: std.sync.Atomic<bool>, native: (u32, mut [u64], mut [u64], mut [u8], mut [u64], mut [u64]) -> bool from { native }) -> End needs { std.os.Libc, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { wasm.Bad, std.sys.IoError } {
+    run_any(move compiled, o, until, true, stop, native)?
+}
+priv fn run_any(move compiled: wasm.Module, o: Options, until: u64, stoppable: bool, stop: std.sync.Atomic<bool>, native: (u32, mut [u64], mut [u64], mut [u8], mut [u64], mut [u64]) -> bool from { native }) -> End needs { std.os.Libc, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { wasm.Bad, std.sys.IoError } {
     let s = wasm.Store { table_room: ELEMENTS }
     let m = s.add_module(move compiled)
     let calls: Vec<u32> = []
@@ -68,17 +83,21 @@ pub fn run_module(move compiled: wasm.Module, o: Options, until: u64, native: (u
     let sys = System.new(o.args, o.env, o.folders)?
     defer sys.close()
     sys.until = until
+    sys.stoppable = stoppable
+    sys.stdin = o.stdin
     if s.module(m).start is .Some(f) {
-        let end = drive(mut s, mut sys, calls, s.reference(inst, f), o.memory, native)
+        let end = drive(mut s, mut sys, calls, s.reference(inst, f), o.memory, stop, native)
         if !(end is .Exit(0)) || sys.status is .Some(_) { return end }
     }
-    drive(mut s, mut sys, calls, start, o.memory, native)
+    drive(mut s, mut sys, calls, start, o.memory, stop, native)
 }
 
 /// Runs one function to its end.
-priv fn drive(mut s: wasm.Store, mut sys: System, calls: [u32], f: u64, most: u64, native: (u32, mut [u64], mut [u64], mut [u8], mut [u64], mut [u64]) -> bool from { native }) -> End needs { std.os.Libc, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+priv fn drive(mut s: wasm.Store, mut sys: System, calls: [u32], f: u64, most: u64, stop: std.sync.Atomic<bool>, native: (u32, mut [u64], mut [u64], mut [u8], mut [u64], mut [u64]) -> bool from { native }) -> End needs { std.os.Libc, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
     let .Some(t) = s.begin(f) else { return .Trap { why: "the instance is closed", trace: [] } }
     let end: End = loop {
+        // Here and not only at a tick: calls of the host can take long.
+        if stop.load(.Relaxed) { break .Trap { why: "it was stopped", trace: s.trace(t) } }
         match s.run_with(mut t, native) {
             .Done => break .Exit(0)
             .Trap(why) => break .Trap { why: wasm.trap_text(why), trace: s.trace(t) }
@@ -88,7 +107,7 @@ priv fn drive(mut s: wasm.Store, mut sys: System, calls: [u32], f: u64, most: u6
                 for i in 0..wasi_args(calls[func]) { a[i] = t.stack[base + i] }
                 let d = s.instances[inst].memory
                 if s.memories.is_empty() { break .Trap { why: "the program has no memory", trace: [] } }
-                let r = sys.call(calls[func], mut s.memories[d].data, a)
+                let r = sys.call(calls[func], mut s.memories[d].data, a, stop)
                 if sys.status is .Some(status) { break .Exit(status) }
                 if sys.late { break .Trap { why: "the time is up", trace: s.trace(t) } }
                 t.stack[base] = r.to_u64()

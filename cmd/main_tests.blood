@@ -32,3 +32,53 @@ test "the command line of precompile" {
         assert r is .None
     }
 }
+
+/// Its _start writes a byte to standard output, and then: (loop (br 0)).
+const LOOP: str = "0061736d01000000010c0260047f7f7f7f017f60000002480216776173695f736e617073686f745f70726576696577310866645f7772697465000016776173695f736e617073686f745f70726576696577310b706f6c6c5f6f6e656f66660000030201010503010001070a01065f737461727400020a2701250041cc01410136020041c80141d001360200410141c801410141d40110001a03400c000b0b"
+/// The same, and then it sleeps for an hour with poll_oneoff.
+const SLEEP: str = "0061736d01000000010c0260047f7f7f7f017f60000002480216776173695f736e617073686f745f70726576696577310866645f7772697465000016776173695f736e617073686f745f70726576696577310b706f6c6c5f6f6e656f66660000030201010503010001070a01065f737461727400020a4301410041cc01410136020041c80141d001360200410141c801410141d40110001a4110410136020041184280c0e285e3e800370300410041c000410141800110011a0b"
+
+/// Tells when the program writes.
+layer Tells(wrote: std.sync.Sink<u64>): std.sys.Stdio {
+    fn read_in(mut _into: std.bytes.Bytes) -> u64 { 0 }
+    fn read_in_max(mut _into: std.bytes.Bytes, _most: u64) -> u64 { 0 }
+    fn write_out(bytes: [u8]) { let _ = wrote.send(bytes.len) }
+    fn write_err_bytes(_bytes: [u8]) {}
+    fn eprintln(_s: str) {}
+    fn is_tty(_fd: i32) -> bool { false }
+}
+
+test "a program is stopped by another thread, interpreted and as machine code" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.os.Libc, native.Machine, std.tasks.PoolTasks } {
+        for hex in [LOOP, SLEEP] {
+            for compile in [false, true] {
+                let file: Vec<u8> = []
+                let _ = file.push_hex_decoded(hex)?
+                let stop = std.sync.Atomic.new(false)
+                let wrote = std.sync.Channel.unbounded<u64>()
+                let says = wrote.sink()
+                let end = scope {
+                    let program = fork { (try stoppable(file, compile, stop, says)).ok() }
+                    let n = wrote.recv_timeout(20_000_000_000)
+                    stop.store(true, .Relaxed)
+                    let end = std.tasks.Task.join_ok(move program)
+                    assert n is .Ok(1)
+                    move end
+                }
+                says.release()
+                wrote.release()
+                assert end is .Some(.Trap { why, .. }) && why == "it was stopped"
+            }
+        }
+    } }
+}
+
+fn stoppable(file: [u8], compile: bool, stop: std.sync.Atomic<bool>, says: std.sync.Sink<u64>) -> wasi.End needs { native.Machine, std.os.Libc, std.sys.Clock, std.sys.Random } fails { wasm.Bad, std.sys.IoError } {
+    let .Some(m) = wasi.load(file, std.u64.MAX)? else { return wasi.late() }
+    let codes = native.Codes {}
+    defer codes.drop()
+    if compile && native.compile(m, { => true }) is .Some(code) { codes.set(0, move code) }
+    provide { Tells(says) } {
+        wasi.run_stoppable(move m, wasi.Options {}, std.u64.MAX, stop) { k, c, st, mem, g, t => codes.run(k, mut c, mut st, mut mem, mut g, mut t) }?
+    }
+}

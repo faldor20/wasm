@@ -10,6 +10,7 @@ struct Watch { from: u64 = 0, took: u64 = 0 }
 
 fn drive(mut s: wasm.Store, mut sys: wasi.System, codes: native.Codes, calls: [u32], f: u64, mut w: Watch) -> str needs { native.Machine, std.os.Libc, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
     let .Some(t) = s.begin(f) else { return "closed" }
+    let never = std.sync.Atomic.new(false)
     let why = loop {
         match s.run_with(mut t, { k, c, st, mem, g, e => codes.run(k, mut c, mut st, mut mem, mut g, mut e) }) {
             .Done => break ""
@@ -23,7 +24,7 @@ fn drive(mut s: wasm.Store, mut sys: wasi.System, codes: native.Codes, calls: [u
                 let a: [u64; 9] = [0, 0, 0, 0, 0, 0, 0, 0, 0]
                 for i in 0..NAMES_ARGS { if base + i < t.stack.len() { a[i] = t.stack[base + i] } }
                 let d = s.instances[inst].memory
-                let r = sys.call(c, mut s.memories[d].data, a)
+                let r = sys.call(c, mut s.memories[d].data, a, never)
                 if sys.status is .Some(x) { sys.status = .None; break if x == 0 { "" } else { "exit $x" } }
                 t.stack[base] = r.to_u64()
             }

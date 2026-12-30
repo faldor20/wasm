@@ -55,6 +55,10 @@ pub struct System {
     pub until: u64 = std.u64.MAX
     /// A call gave up for that.
     pub late: bool = false
+    /// Whether the flag that `call` gets may be set by another thread: waits then look at it every 10 ms.
+    pub stoppable: bool = false
+    /// See `Options.stdin`.
+    pub stdin: Option<i32> = .None
 }
 
 /// `env` has "name=value" strings.
@@ -234,8 +238,12 @@ priv fn System.shut(mut s: System, fd: u64) needs { std.os.Libc } {
     if raw >= 0 { close_all([raw]) }
 }
 
-/// Waits until one of these descriptors has something to read, but no longer than `most` nanoseconds. Which of them do?
-priv fn wait_for(fds: [i32], most: u64) -> Vec<bool> needs { std.os.Libc, std.sys.Clock } {
+/// The longest that a wait goes without a look at something else, in nanoseconds.
+priv const SLICE: u64 = 10_000_000
+
+/// Waits until one of these descriptors has something to read, but no longer than `most` nanoseconds or until `stop`.
+/// Which of them do?
+priv fn System.wait_for(s: System, fds: [i32], most: u64, stop: std.sync.Atomic<bool>) -> Vec<bool> needs { std.os.Libc, std.sys.Clock } {
     let start = std.sys.Clock.now()
     let first = true
     loop {
@@ -243,29 +251,46 @@ priv fn wait_for(fds: [i32], most: u64) -> Vec<bool> needs { std.os.Libc, std.sy
         let has: Vec<bool> = []
         for fd in fds { has.push(std.os.term_poll(fd, std.os.POLLIN, 0) != 0) }
         let gone = std.sys.Clock.now() - start
-        if has.contains(true) || (gone >= most && !first) || most == 0 { return has }
+        if has.contains(true) || (gone >= most && !first) || most == 0 || stop.load(.Relaxed) { return has }
         first = false
         let ms = (most - std.num.min(gone, most)).saturating_add(999_999) / 1_000_000
         // The system waits for the first one. The others have their turn often.
-        let _ = std.os.term_poll(fds[0], std.os.POLLIN, std.num.min(ms, if fds.len == 1 { 1_000_000_000 } else { 10 }).to_i32())
+        let _ = std.os.term_poll(fds[0], std.os.POLLIN, std.num.min(ms, if fds.len == 1 && !s.stoppable { 1_000_000_000 } else { SLICE / 1_000_000 }).to_i32())
     }
 }
-/// Waits for something to read if there is a time limit. Fails when that passes.
-priv fn System.wait(mut s: System, raw: i32) needs { std.os.Libc, std.sys.Clock } fails { Fault } {
-    if s.until == std.u64.MAX { return }
+/// Sleeps `most` nanoseconds, or until `stop`.
+priv fn System.sleep(s: System, most: u64, stop: std.sync.Atomic<bool>) needs { std.sys.Clock } {
+    if !s.stoppable {
+        std.sys.Clock.sleep(std.time.nanos(most))
+        return
+    }
+    let end = std.sys.Clock.now().saturating_add(most)
+    let left = most
+    while left > 0 && !stop.load(.Relaxed) {
+        let step = std.num.min(left, SLICE)
+        std.sys.Clock.sleep(std.time.nanos(step))
+        let now = std.sys.Clock.now()
+        // Each step sleeps a little too long. The first of these ends it with a clock that stands still, as in tests.
+        left = std.num.min(left - step, if end > now { end - now } else { 0 })
+    }
+}
+/// Waits for something to read if the program may be stopped or late meanwhile. Fails when it is.
+priv fn System.wait(mut s: System, raw: i32, stop: std.sync.Atomic<bool>) needs { std.os.Libc, std.sys.Clock } fails { Fault } {
+    if s.until == std.u64.MAX && !s.stoppable { return }
     let now = std.sys.Clock.now()
-    if !wait_for([raw], if s.until > now { s.until - now } else { 0 })[0] {
-        s.late = true
+    let most = if s.until == std.u64.MAX { std.i64.MAX.to_u64() } else if s.until > now { s.until - now } else { 0 }
+    if !s.wait_for([raw], most, stop)[0] {
+        s.late = !stop.load(.Relaxed)
         fail Fault { n: INTR }
     }
 }
 
 /// Reads into `n` bytes of memory from `p` on.
-priv fn System.read(mut s: System, mut mem: [u8], fd: u64, p: u64, n: u64, at: Option<u64>) -> u64 needs { std.os.Libc, std.sys.Stdio, std.sys.Clock } fails { Fault } {
+priv fn System.read(mut s: System, mut mem: [u8], fd: u64, p: u64, n: u64, at: Option<u64>, stop: std.sync.Atomic<bool>) -> u64 needs { std.os.Libc, std.sys.Stdio, std.sys.Clock } fails { Fault } {
     let raw = s.files[fd].fd
     match s.files[fd].kind {
         STDIN => {
-            s.wait(0)?
+            if s.stdin is .Some(own) { s.wait(own, stop)? }
             let got = std.bytes.Bytes.new()
             let k = std.sys.Stdio.read_in_max(mut got, std.num.min(n, 1 << 20)) catch { std.sys.IoError { kind, .. } => fail Fault { n: of_stream(kind) } }
             put(mut mem, p, got)?
@@ -276,7 +301,7 @@ priv fn System.read(mut s: System, mut mem: [u8], fd: u64, p: u64, n: u64, at: O
             on_file(raw) { mut f => try f.pread(mut mem[p..p + n], from) }?
         }
         STREAM => {
-            s.wait(raw)?
+            s.wait(raw, stop)?
             on_file(raw) { mut f => try f.read(mut mem[p..p + n]) }?
         }
         _ => fail Fault { n: BADF }
@@ -304,7 +329,7 @@ priv fn System.write(mut s: System, mem: [u8], fd: u64, p: u64, n: u64, at: Opti
     n
 }
 
-priv fn System.read_all(mut s: System, mut mem: [u8], fd: u64, list: u64, count: u64, at: Option<u64>, out: u64) needs { std.os.Libc, std.sys.Stdio, std.sys.Clock } fails { Fault } {
+priv fn System.read_all(mut s: System, mut mem: [u8], fd: u64, list: u64, count: u64, at: Option<u64>, out: u64, stop: std.sync.Atomic<bool>) needs { std.os.Libc, std.sys.Stdio, std.sys.Clock } fails { Fault } {
     let total: u64 = 0
     check(mem, out, 4)?
     for i in 0..count {
@@ -312,7 +337,7 @@ priv fn System.read_all(mut s: System, mut mem: [u8], fd: u64, list: u64, count:
         if n == 0 { continue }
         let from: Option<u64> = if at is .Some(x) { .Some(offset(x)? + total) } else { .None }
         // What was read already is the answer when a later buffer fails.
-        let got = match try s.read(mut mem, fd, p, n, from) {
+        let got = match try s.read(mut mem, fd, p, n, from, stop) {
             .Ok(k) => k
             .Err(e) => if total > 0 { break } else { fail e }
         }
@@ -449,7 +474,7 @@ priv fn with(to: i32, d: std.os.DirFd, name: str, new: str, rename: bool) needs 
 
 // ---- waiting ----
 
-priv fn System.poll(mut s: System, mut mem: [u8], subs: u64, events: u64, n: u64, out: u64) needs { std.os.Libc, std.sys.Clock } fails { Fault } {
+priv fn System.poll(mut s: System, mut mem: [u8], subs: u64, events: u64, n: u64, out: u64, stop: std.sync.Atomic<bool>) needs { std.os.Libc, std.sys.Clock } fails { Fault } {
     if n == 0 { fail Fault { n: INVAL } }
     check(mem, subs, n * 48)?
     check(mem, events, n * 32)?
@@ -465,10 +490,17 @@ priv fn System.poll(mut s: System, mut mem: [u8], subs: u64, events: u64, n: u64
         let kind = mem[p + 8]
         let which = get32(mem, p + 16)?
         if kind != 0 {
-            // Files are always ready.
-            if kind == 1 && which < s.files.len() && (s.files[which].kind == STDIN || s.files[which].kind == STREAM) {
+            // Files are always ready, and so is a standard input that only the host's Stdio knows.
+            let raw: Option<i32> = if kind != 1 || which >= s.files.len() { .None } else {
+                match s.files[which].kind {
+                    STDIN => s.stdin
+                    STREAM => .Some(s.files[which].fd)
+                    _ => .None
+                }
+            }
+            if raw is .Some(x) {
                 reads.push(user)
-                from.push(if s.files[which].kind == STDIN { 0 } else { s.files[which].fd })
+                from.push(x)
                 continue
             }
             let error: u16 = if which < s.files.len() && s.files[which].kind != CLOSED { 0 } else { BADF }
@@ -487,7 +519,7 @@ priv fn System.poll(mut s: System, mut mem: [u8], subs: u64, events: u64, n: u64
         clocks.push((user, t))
     }
     if !ready.is_empty() && !reads.is_empty() {
-        let has = wait_for(from, 0)
+        let has = s.wait_for(from, 0, stop)
         for i in 0..reads.len() { if has[i] { ready.push((reads[i], 1, 0)) } }
     }
     if ready.is_empty() {
@@ -497,12 +529,13 @@ priv fn System.poll(mut s: System, mut mem: [u8], subs: u64, events: u64, n: u64
         let left = if s.until > now { s.until - now } else { 0 }
         let most = std.num.min(std.num.min(wait, left), std.i64.MAX.to_u64())
         if reads.is_empty() {
-            std.sys.Clock.sleep(std.time.nanos(most))
+            s.sleep(most, stop)
         } else {
-            let has = wait_for(from, most)
+            let has = s.wait_for(from, most, stop)
             for i in 0..reads.len() { if has[i] { ready.push((reads[i], 1, 0)) } }
         }
         if ready.is_empty() {
+            if stop.load(.Relaxed) { fail Fault { n: INTR } }
             s.late = s.until != std.u64.MAX && left < wait
             for (user, t) in clocks { if t <= wait { ready.push((user, 0, 0)) } }
         }
@@ -522,23 +555,23 @@ priv fn time(which: u64) -> u64 needs { std.sys.Clock } { if which == 0 { std.sy
 // ---- the functions ----
 
 /// Runs function `f`, a number of `function`, and returns WASI's error or 0. The arguments' upper halves don't matter
-/// where the function takes an i32.
-pub fn System.call(mut s: System, f: u32, mut mem: [u8], given: [u64; 9]) -> u16 needs { std.os.Libc, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+/// where the function takes an i32. With `s.stoppable`, waits end soon after another thread sets `stop`.
+pub fn System.call(mut s: System, f: u32, mut mem: [u8], given: [u64; 9], stop: std.sync.Atomic<bool>) -> u16 needs { std.os.Libc, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
     let a = given
     for i in 0..PARAMS[f].len() { if PARAMS[f].byte(i) == 'i' { a[i] &= 0xffff_ffff } }
     try {
-        s.answer(NAMES[f], mut mem, a)?
+        s.answer(NAMES[f], mut mem, a, stop)?
         0
     } catch {
         Fault { n } => n
     }
 }
 
-priv fn System.answer(mut s: System, name: str, mut mem: [u8], a: [u64]) needs { std.os.Libc, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { Fault } {
+priv fn System.answer(mut s: System, name: str, mut mem: [u8], a: [u64], stop: std.sync.Atomic<bool>) needs { std.os.Libc, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { Fault } {
     match name {
         // The two that programs call most.
         "fd_write" => s.write_all(mut mem, s.file(a[0])?, a[1], a[2], .None, a[3])?
-        "fd_read" => s.read_all(mut mem, s.file(a[0])?, a[1], a[2], .None, a[3])?
+        "fd_read" => s.read_all(mut mem, s.file(a[0])?, a[1], a[2], .None, a[3], stop)?
 
         "args_get" => put_list(mut mem, s.args, a[0], a[1])?
         "args_sizes_get" => put_sizes(mut mem, s.args, a[0], a[1])?
@@ -564,7 +597,7 @@ priv fn System.answer(mut s: System, name: str, mut mem: [u8], a: [u64]) needs {
         }
         "sched_yield" => {}
         "proc_exit" => s.status = .Some(a[0].to_u32())
-        "poll_oneoff" => s.poll(mut mem, a[0], a[1], a[2], a[3])?
+        "poll_oneoff" => s.poll(mut mem, a[0], a[1], a[2], a[3], stop)?
 
         "fd_advise" => { let _ = s.file(a[0])? }
         "fd_allocate" => {
@@ -629,7 +662,7 @@ priv fn System.answer(mut s: System, name: str, mut mem: [u8], a: [u64]) needs {
             let t = times(a[1], a[2], a[3])?
             on_file(s.files[fd].fd) { mut f => try std.os.futimens(f.borrow().raw_fd(), t) }?
         }
-        "fd_pread" => s.read_all(mut mem, s.seekable(a[0])?, a[1], a[2], .Some(a[3]), a[4])?
+        "fd_pread" => s.read_all(mut mem, s.seekable(a[0])?, a[1], a[2], .Some(a[3]), a[4], stop)?
         "fd_pwrite" => s.write_all(mut mem, s.seekable(a[0])?, a[1], a[2], .Some(a[3]), a[4])?
         "fd_prestat_get" => {
             let .Some(g) = s.files[s.entry(a[0])?].given else { fail Fault { n: BADF } }

@@ -30,7 +30,7 @@ struct Usage { msg: str }
 
 struct Job {
     file: str = ""
-    o: wasi.Options = wasi.Options {}
+    o: wasi.Options = wasi.Options { stdin: .Some(0) }
     compile: bool = false
     /// The folder for machine code, or "".
     cache: str = ""

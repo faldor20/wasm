@@ -4,7 +4,7 @@ Package {
     version: "0.1.0"
     entry: "blood_wasm.main"
     caps: [.Clock, .Env, .Fs, .Random, .Stdio]
-    test_caps: [.Clock, .Env, .Fs, .Random, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Random, .Scheduler, .Stdio]
     deps: [
         Dep { name: "wasm", caps: [] }
         Dep { name: "native", caps: [], allow_ffi: true }

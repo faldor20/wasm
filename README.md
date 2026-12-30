@@ -148,8 +148,28 @@ match wasi.run(file, options)? {
 ```
 
 `wasi.Options` also has the variables, the folders, and the limits for memory and time. The caller provides `std.sys.Host` and
-`std.os.Libc`, and its own package needs `ffi: Ffi {}`. For a local clone with a `file://` address, set
-`BLOOD_PKG_ALLOW_LOCAL=1`, as `wasi` depends on `wasm` from the same place.
+`std.os.Libc`, and its own package needs `ffi: Ffi {}`.
+
+The program's standard streams are the caller's `std.sys.Stdio`. With that of `std.sys.Host`, set `Options.stdin` to `.Some(0)`:
+only then does a time limit also end a wait for input, and does `poll_oneoff` know whether there is any. Without it, no
+descriptor is touched and input always counts as ready, so a caller with a Stdio of its own leaves it out.
+
+`wasi.run_stoppable` is `run_module` for a program that another thread can stop:
+
+```blood
+let stop = std.sync.Atomic.new(false)
+let end = scope {
+    let program = fork { run_it(module, stop) } // calls wasi.run_stoppable(move m, options, until, stop) { ... }
+    // ...
+    stop.store(true, .Relaxed)
+    std.tasks.Task.join_ok(move program) // .Trap { why: "it was stopped", .. }
+}
+```
+
+It mostly takes less than 10 ms. A caller whose Stdio waits in `read_in_max` has to end that itself after it sets `stop`, for
+example with the end of the input. `wasm.compile_while` and `native.compile` can look at the same flag in their `go_on`.
+
+For a local clone with a `file://` address, set `BLOOD_PKG_ALLOW_LOCAL=1`, as `wasi` depends on `wasm` from the same place.
 
 ### The command
 

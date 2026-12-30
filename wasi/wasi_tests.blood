@@ -13,10 +13,15 @@ fn module(hex: str) -> Vec<u8> fails { std.Malformed } {
 
 test "wasi: a program reads and prints" {
     provide { std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.os.Libc } {
-        std.sys.Stdio.Capture.feed_text("hi there\n")
-        let end = run(module(ECHO)?, Options {})?
-        assert end is .Exit(0)
-        assert std.sys.Stdio.Capture.stdout_text()? == "hi there\n"
+        // With a time limit too it reads what the caller's Stdio has, and doesn't wait for the real standard input.
+        let limits: [Option<u64>; 2] = [.None, .Some(1_000_000_000)]
+        for time in limits {
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.feed_text("hi there\n")
+            let end = run(module(ECHO)?, Options { time })?
+            assert end is .Exit(0)
+            assert std.sys.Stdio.Capture.stdout_text()? == "hi there\n"
+        }
     }
 }
 
