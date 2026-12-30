@@ -322,6 +322,8 @@ fn exec(single: bool, home: u64, m: Module, inst: Instance, mut tables: [TableDa
                 globals[g + 1] = regs[a + 1]
             }
             29 => {
+                // It can be the last of its function, and `Store.trace` takes a place at a function's start for a call.
+                pc -= 1
                 why = TRAP_UNREACHABLE
                 break
             }
