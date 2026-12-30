@@ -2,8 +2,9 @@ namespace blood_wasm
 
 const HELP: str = """
     Usage: blood-wasm run [options] FILE.wasm [--] [arguments]
+           blood-wasm precompile [options] FILE.wasm -o OUT
 
-    Runs a WASI preview 1 program. It has no files, folders or environment variables but those named here.
+    run: runs a WASI preview 1 program. It has no files, folders or environment variables but those named here.
 
       --dir PATH[::NAME]       a folder it may read and change; NAME is what the program calls it
       --read-dir PATH[::NAME]  a folder it may only read
@@ -11,9 +12,18 @@ const HELP: str = """
       --max-memory MIB         the most memory it may have (default 4096)
       --timeout SECONDS        how long it may run
       --compile                make machine code of the program first (64-bit ARM, x86-64 Linux)
+      --code-cache DIR         with --compile: keep the machine code in this folder, and use what is there. Who can write to
+                               the folder can run anything as you
 
     The status is the program's own. It is 134 when the program is stopped, by a trap, --timeout or a fault, 126 when the
     file can't be run, and 2 when the command line is wrong.
+
+    precompile: writes the machine code that the package native loads. It doesn't run the program.
+
+      --processor x64|arm64    what it is for (default: this machine's)
+      --has N                  for x64, the sum of the extensions it may use: 1 SSE4.1, 2 POPCNT, 4 LZCNT, 8 BMI1, 16 BMI2
+                               (default 31). It is only loaded where the processor has the same ones
+      -o OUT                   the file to write
     """
 
 struct Usage { msg: str }
@@ -22,6 +32,14 @@ struct Job {
     file: str = ""
     o: wasi.Options = wasi.Options {}
     compile: bool = false
+    /// The folder for machine code, or "".
+    cache: str = ""
+}
+struct Precompile {
+    file: str = ""
+    out: str = ""
+    /// None for this machine.
+    target: Option<native.Target> = .None
 }
 
 priv fn folder(x: str, read_only: bool) -> wasi.Folder {
@@ -54,7 +72,7 @@ fn parse(args: [str]) -> Job needs { std.sys.Env } fails { Usage } {
             name = name[..at].clone()
             given = true
         }
-        if name != "--dir" && name != "--read-dir" && name != "--env" && name != "--max-memory" && name != "--timeout" { fail Usage { msg: "unknown option $name" } }
+        if name != "--dir" && name != "--read-dir" && name != "--env" && name != "--max-memory" && name != "--timeout" && name != "--code-cache" { fail Usage { msg: "unknown option $name" } }
         if !given {
             if i >= args.len { fail Usage { msg: "$name needs a value" } }
             value = args[i].clone()
@@ -70,10 +88,12 @@ fn parse(args: [str]) -> Job needs { std.sys.Env } fails { Usage } {
                     job.o.env.push("$value=$x")
                 }
             }
+            "--code-cache" => job.cache = value.clone()
             "--max-memory" => job.o.memory = positive(name, value, 4096)? * 1_048_576
             _ => job.o.time = .Some(positive(name, value, 1_000_000_000)? * 1_000_000_000)
         }
     }
+    if job.cache != "" && !job.compile { fail Usage { msg: "--code-cache needs --compile" } }
     if i >= args.len { fail Usage { msg: "no file is named" } }
     job.file = args[i].clone()
     i += 1
@@ -84,6 +104,66 @@ fn parse(args: [str]) -> Job needs { std.sys.Env } fails { Usage } {
     job
 }
 
+/// Reads the arguments that follow "precompile".
+fn parse_precompile(args: [str]) -> Precompile fails { Usage } {
+    let job = Precompile {}
+    let processor = ""
+    let has: Option<u32> = .None
+    let i: u64 = 0
+    while i < args.len {
+        let name = args[i].clone()
+        i += 1
+        if !name.starts_with("-") {
+            if job.file != "" { fail Usage { msg: "more than one file is named" } }
+            job.file = name.clone()
+            continue
+        }
+        if name != "--processor" && name != "--has" && name != "-o" { fail Usage { msg: "unknown option $name" } }
+        if i >= args.len { fail Usage { msg: "$name needs a value" } }
+        let value = args[i].clone()
+        i += 1
+        match name {
+            "--processor" => processor = value.clone()
+            "--has" => {
+                let n = std.num.parse_u64(value) ?? std.u64.MAX
+                if n > native.ALL_X64.to_u64() { fail Usage { msg: "--has takes a number from 0 to ${native.ALL_X64}" } }
+                has = .Some(n.to_u32())
+            }
+            _ => job.out = value.clone()
+        }
+    }
+    if job.file == "" { fail Usage { msg: "no file is named" } }
+    if job.out == "" { fail Usage { msg: "-o names the file to write" } }
+    if has.is_some() && processor != "x64" { fail Usage { msg: "--has needs --processor x64" } }
+    match processor {
+        "" => {}
+        "x64" => job.target = .Some(.X64 { has: has ?? native.ALL_X64 })
+        "arm64" => job.target = .Some(.Arm64)
+        _ => fail Usage { msg: "--processor takes x64 or arm64" }
+    }
+    job
+}
+priv fn precompile(job: Precompile) needs { native.Machine, std.sys.Clock, std.sys.Fs } fails { Usage, wasm.Bad, std.sys.IoError } {
+    let target = if job.target.is_some() { job.target } else { native.this_machine() }
+    let .Some(t) = target else { fail Usage { msg: "there is no compiler for this machine: name a --processor" } }
+    let file = std.sys.Fs.read(job.file)?
+    let .Some(m) = wasi.load(file, std.u64.MAX)? else { return }
+    let .Some(made) = native.save(file, m, t) { => true } else { fail wasm.Bad { msg: "it is too large for machine code" } }
+    std.sys.Fs.write_atomic(job.out, made)?
+}
+
+/// `native.compile_saved` with the files of a folder. What can't be written is made again the next time.
+priv fn compile_cached(file: [u8], m: wasm.Module, folder: str, go_on: () -> bool from { go_on }) -> Option<native.Code> needs { native.Machine, std.sys.Fs, std.sys.Stdio } {
+    native.compile_saved(file, m, go_on, { name => (try std.sys.Fs.read(std.path.join(folder, name))).ok() }) { name, bytes =>
+        try {
+            std.sys.Fs.make_dir_all(folder)?
+            std.sys.Fs.write_atomic(std.path.join(folder, name), bytes)?
+        } catch {
+            std.sys.IoError { path, kind } => std.sys.Stdio.eprintln("blood-wasm: the machine code isn't kept: $path: ${kind.message()}")
+        }
+    }
+}
+
 priv fn start(job: Job) -> wasi.End needs { native.Machine, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { wasm.Bad, std.sys.IoError } {
     let file = std.sys.Fs.read(job.file)?
     if !job.compile { return wasi.run(file, job.o)? }
@@ -91,7 +171,12 @@ priv fn start(job: Job) -> wasi.End needs { native.Machine, std.os.Libc, std.sys
     let .Some(m) = wasi.load(file, until)? else { return wasi.late() }
     let codes = native.Codes {}
     defer codes.drop()
-    if native.compile(m, { => until == std.u64.MAX || std.sys.Clock.now() < until }) is .Some(code) { codes.set(0, move code) }
+    let made = if job.cache == "" {
+        native.compile(m) { => until == std.u64.MAX || std.sys.Clock.now() < until }
+    } else {
+        compile_cached(file, m, job.cache) { => until == std.u64.MAX || std.sys.Clock.now() < until }
+    }
+    if made is .Some(code) { codes.set(0, move code) }
     wasi.run_module(move m, job.o, until) { k, c, st, m, g, t => codes.run(k, mut c, mut st, mut m, mut g, mut t) }?
 }
 
@@ -103,6 +188,10 @@ pub fn main() -> u8 {
             return if args.is_empty() { 2 } else { 0 }
         }
         try {
+            if args[0] == "precompile" {
+                precompile(parse_precompile(args[1..])?)?
+                return 0
+            }
             if args[0] != "run" { fail Usage { msg: "unknown command ${args[0]}" } }
             let job = parse(args[1..])?
             let end = start(job)?

@@ -1,0 +1,208 @@
+namespace native
+
+// Machine code as bytes, to keep it or to make it on another machine.
+//
+// The numbers are little-endian:
+//
+//     0   "WASMCODE"
+//     8   the format's version, 32 bits
+//     12  the processor, 32 bits: 1 for arm64, 2 for x86-64
+//     16  the key, 32 bytes
+//     48  the XXH64 of all that follows
+//     56  how many bytes of code there are, where its entry is, how many places and how many functions there are, and how
+//         many bytes the places take: 64 bits each
+//     96  the code, the functions with 64 bits each, and the places
+//
+// Most places are 0. For each other one there are two LEB128 numbers: how many zeros are before it, and how far it is from
+// the last one, with the sign in bit 0.
+//
+// The checksum finds a file that is damaged or cut off, and the offsets are checked too. Neither helps against someone who
+// can write the file: that is machine code, which runs with all the rights of the program that loads it.
+
+/// Has to change whenever a generator, or the code of the interpreter that it reads, makes other machine code or places of
+/// the same module: it is what keeps old code from being loaded. A test in native_tests.blood fails until it does.
+priv const GENERATOR: u32 = 1
+
+priv const MAGIC: str = "WASMCODE"
+priv const FORMAT: u32 = 1
+priv const AT_KEY: u64 = 16
+priv const AT_SUM: u64 = 48
+priv const AT_SIZE: u64 = 56
+priv const AT_ENTRY: u64 = 64
+priv const AT_PLACES: u64 = 72
+priv const AT_FUNCS: u64 = 80
+priv const AT_PLACE_BYTES: u64 = 88
+priv const HEADER: u64 = 96
+
+/// Every extension of x86-64 that the machine code can use, which all processors with x86-64-v3 have.
+pub const ALL_X64: u32 = wasm.HAS_SSE41 | wasm.HAS_POPCNT | wasm.HAS_LZCNT | wasm.HAS_BMI1 | wasm.HAS_BMI2
+
+/// What machine code is for.
+@derive(Copy)
+pub enum Target {
+    Arm64
+    /// With the extensions that `has` names: `wasm.HAS_SSE41` and the like.
+    X64 { has: u32 }
+}
+/// This machine. None if there is no compiler for it.
+pub fn this_machine() -> Option<Target> needs { Machine } {
+    match Machine.processor() {
+        ARM64 => .Some(.Arm64)
+        X64 => .Some(.X64 { has: Machine.has() })
+        _ => .None
+    }
+}
+priv fn processor_of(t: Target) -> u32 {
+    match t {
+        .Arm64 => ARM64.to_u32()
+        .X64 { .. } => X64.to_u32()
+    }
+}
+
+/// Says when saved code may be used: for the same module, processor, extensions and generator.
+priv fn key_of(file: [u8], t: Target) -> [u8; 32] {
+    let head: Vec<u8> = []
+    head.push_u32_le(GENERATOR)
+    head.push_u32_le(processor_of(t))
+    head.push_u32_le(if t is .X64 { has } { has } else { 0 })
+    let h = std.hash.Blake3.new()
+    h.update(head)
+    h.update(file)
+    h.finish()
+}
+
+/// Makes the machine code of `m`, which was compiled from `file`, for any processor, as bytes for `load`. It needs no executable memory. None if `go_on`
+/// stopped it, or if the module is too large.
+pub fn save(file: [u8], m: wasm.Module, t: Target, go_on: () -> bool from { go_on }) -> Option<Vec<u8>> { save_as(m, t, key_of(file, t), go_on) }
+priv fn save_as(m: wasm.Module, t: Target, key: [u8; 32], go_on: () -> bool from { go_on }) -> Option<Vec<u8>> {
+    let out = Vec.zeroed_u8(HEADER)
+    let made = match t {
+        .Arm64 => wasm.generate_arm64(m, go_on) { to, words =>
+            if HEADER + to == out.len() {
+                for w in words { out.push_u32_le(w) }
+            } else {
+                for i in 0..words.len { out.put_u32_le(HEADER + to + i * 4, words[i]) }
+            }
+        }
+        .X64 { has } => wasm.generate_x64(m, has, go_on) { to, bytes =>
+            if HEADER + to == out.len() { out.push_bytes(bytes) } else { out.copy_from_slice(HEADER + to, bytes, 0, bytes.len) }
+        }
+    }
+    let .Some(x) = made else { return .None }
+    assert out.len() == HEADER + x.size
+    for f in x.funcs { out.push_u64_le(f) }
+    let places = out.len()
+    let zeros: u64 = 0
+    let last: u64 = 0
+    for p in x.at {
+        if p == 0 {
+            zeros += 1
+            continue
+        }
+        let n = p.to_u64()
+        push_number(mut out, zeros)
+        push_number(mut out, if n >= last { (n - last) << 1 } else { (last - n) << 1 | 1 })
+        zeros = 0
+        last = n
+    }
+    out.copy_from_str(0, MAGIC, 0, MAGIC.len())
+    out.put_u32_le(8, FORMAT)
+    out.put_u32_le(12, processor_of(t))
+    out.copy_from_slice(AT_KEY, key, 0, 32)
+    out.put_u64_le(AT_SIZE, x.size)
+    out.put_u64_le(AT_ENTRY, x.entry)
+    out.put_u64_le(AT_PLACES, x.at.len())
+    out.put_u64_le(AT_FUNCS, x.funcs.len())
+    out.put_u64_le(AT_PLACE_BYTES, out.len() - places)
+    let sum = std.hash.xxh64(out.view_range(AT_SIZE, out.len()), 0)
+    out.put_u64_le(AT_SUM, sum)
+    .Some(move out)
+}
+priv fn push_number(mut out: Vec<u8>, x: u64) {
+    let rest = x
+    while rest >= 128 {
+        out.push_byte((rest & 127 | 128).to_u8())
+        rest >>= 7
+    }
+    out.push_byte(rest.to_u8())
+}
+
+/// Puts the bytes of `save` in executable memory, for `m`, which has to be compiled from `file`. None if they are damaged, or for another module, processor or version of
+/// the generators, or if the system refuses the memory: then use `compile`.
+pub fn load(file: [u8], m: wasm.Module, saved: [u8]) -> Option<Code> needs { Machine } {
+    let .Some(t) = this_machine() else { return .None }
+    load_as(m, t, key_of(file, t), saved)
+}
+/// `t` has to be what this machine can run.
+priv fn load_as(m: wasm.Module, t: Target, key: [u8; 32], saved: [u8]) -> Option<Code> needs { Machine } {
+    if saved.len < HEADER || !std.bytes.starts_with(saved, std.bytes.of_str(MAGIC)) { return .None }
+    if std.bytes.load_u32_le(saved, 8) != FORMAT || std.bytes.load_u32_le(saved, 12) != processor_of(t) { return .None }
+    if !std.bytes.eq(saved[AT_KEY..AT_SUM], key) { return .None }
+    if std.hash.xxh64(saved[AT_SIZE..], 0) != std.bytes.load_u64_le(saved, AT_SUM) { return .None }
+
+    let code = std.bytes.load_u64_le(saved, AT_SIZE)
+    let entry = std.bytes.load_u64_le(saved, AT_ENTRY)
+    let place_bytes = std.bytes.load_u64_le(saved, AT_PLACE_BYTES)
+    // The machine code uses these two without a check of its own.
+    let count = m.code.len() + 1
+    if std.bytes.load_u64_le(saved, AT_PLACES) != count || std.bytes.load_u64_le(saved, AT_FUNCS) != m.funcs.len() { return .None }
+    if code > wasm.MOST_CODE * 4 || place_bytes > saved.len || saved.len != HEADER + code + m.funcs.len() * 8 + place_bytes { return .None }
+    if !starts(t, code, entry) { return .None }
+
+    let funcs: Vec<u64> = Vec.with_capacity(m.funcs.len())
+    for i in 0..m.funcs.len() {
+        let f = std.bytes.load_u64_le(saved, HEADER + code + i * 8)
+        if !starts(t, code, f >> 32) { return .None }
+        funcs.push(f)
+    }
+    let places = Vec.filled<u32>(count, 0)
+    let r = std.bytes.Reader.new(saved[saved.len - place_bytes..])
+    let next: u64 = 0
+    let last: u64 = 0
+    while !r.is_empty() {
+        let .Some(zeros) = number(mut r) else { return .None }
+        let .Some(by) = number(mut r) else { return .None }
+        next += zeros
+        if next >= count || (by & 1 != 0 && by >> 1 > last) { return .None }
+        last = if by & 1 != 0 { last - (by >> 1) } else { last + (by >> 1) }
+        if !starts(t, code, last) { return .None }
+        places[next] = last.to_u32()
+        next += 1
+    }
+
+    let size = pages(code)
+    let at = Machine.map(size)
+    if at == 0 { return .None }
+    Machine.copy_bytes(at, saved[HEADER..HEADER + code], code)
+    if Machine.seal(at, size) != 0 {
+        Machine.unmap(at, size)
+        return .None
+    }
+    .Some(Code { at, size, entry, places: move places, funcs: move funcs })
+}
+/// Whether an instruction can be at x, in so many bytes of code.
+priv fn starts(t: Target, code: u64, x: u64) -> bool { x < code && (t is .X64 { .. } || x & 3 == 0) }
+/// A number of `push_number`, of 35 bits at most.
+priv fn number(mut r: std.bytes.Reader) -> Option<u64> {
+    let x: u64 = 0
+    for i in 0..5u64 {
+        let .Some(b) = r.u8() else { return .None }
+        x |= (b & 127).to_u64() << (i * 7)
+        if b < 128 { return .Some(x) }
+    }
+    .None
+}
+
+/// As `compile`, for `m`, which was compiled from `file`, with the machine code that `read` finds under a name, if that can be used. If not, it is made and given to
+/// `write` with the name, which is different for each key.
+pub fn compile_saved(file: [u8], m: wasm.Module, go_on: () -> bool from { go_on }, read: (str) -> Option<Vec<u8>> from { read }, write: (str, [u8]) -> () from { write }) -> Option<Code> needs { Machine } {
+    let .Some(t) = this_machine() else { return .None }
+    let key = key_of(file, t)
+    let name = "${std.enc.hex_32(key)}.wasmcode"
+    if read(name) is .Some(old) {
+        if load_as(m, t, key, old) is .Some(code) { return .Some(move code) }
+    }
+    let .Some(made) = save_as(m, t, key, go_on) else { return .None }
+    write(name, made)
+    load_as(m, t, key, made)
+}

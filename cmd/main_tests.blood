@@ -16,9 +16,19 @@ test "the command line" {
 
 test "command lines that are wrong" {
     provide { std.sys.Env.Test } {
-        for line in ["--dir", "--what p.wasm", "--timeout 0 p.wasm", "--max-memory 5000 p.wasm", "--env A=1"] {
+        for line in ["--dir", "--what p.wasm", "--timeout 0 p.wasm", "--max-memory 5000 p.wasm", "--env A=1", "--code-cache d p.wasm"] {
             let r: Option<Job> = try parse(line.split(" "))
             assert r is .None
         }
+    }
+}
+
+test "the command line of precompile" {
+    let job = parse_precompile(["--processor", "x64", "--has", "3", "a.wasm", "-o", "b"])?
+    assert job.file == "a.wasm" && job.out == "b" && job.target is .Some(.X64 { has }) && has == 3
+    assert parse_precompile(["a.wasm", "-o", "b", "--processor", "arm64"])?.target is .Some(.Arm64)
+    for line in ["a.wasm", "-o b", "a.wasm b.wasm -o c", "--has 3 a.wasm -o b", "--processor x64 --has 32 a.wasm -o b", "--processor arm a.wasm -o b"] {
+        let r: Option<Precompile> = try parse_precompile(line.split(" "))
+        assert r is .None
     }
 }

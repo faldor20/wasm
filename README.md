@@ -114,6 +114,20 @@ provides `native.Machine` inside `provide { std.Unsafe }`. An app that is signed
 `com.apple.security.cs.allow-jit`. The interpreter's memory accesses are checked by Blood. In machine code the checks are part of
 what is generated, so a mistake in the compiler could let a module reach the host's memory.
 
+A large module takes a while to compile: 10 MB about a second. `native.save` gives the machine code as bytes, and `native.load`
+takes them instead of `compile`:
+
+```blood
+// m is what wasm.compile made of file.
+let saved = native.save(file, m, .Arm64) { => true } // Option<Vec<u8>>, for any processor, made on any machine
+let code = native.load(file, m, bytes)               // Option<native.Code>
+```
+
+`load` gives none unless the bytes were made of the same module, for this processor and its extensions, by the same version of
+the compiler, and are undamaged: use `compile` then. `native.compile_saved` does all that, with functions that read and write
+the bytes by a name. **Load only what you made or trust.** The bytes are machine code: whoever can change them runs what they
+want as you. After a change of a compiler, raise `GENERATOR` in [native/saved.blood](native/saved.blood); a test says when.
+
 `wasi.run_module` takes the same function for a whole program; [cmd/main.blood](cmd/main.blood) uses it.
 
 ### The package `wasi`
@@ -158,9 +172,14 @@ It runs programs compiled for WASI preview 1, such as those of `zig cc -target w
 | `--max-memory MIB` | the most memory it may have (default 4096) |
 | `--timeout SECONDS` | how long it may take, with loading; a program that waits for its output to be read isn't stopped |
 | `--compile` | make machine code of the program first, on 64-bit ARM and x86-64 Linux; elsewhere it is interpreted |
+| `--code-cache DIR` | with `--compile`: keep the machine code in this folder and use what is there; who can write to it can run anything as you |
 
 It always has its arguments, standard input and output, the clocks and random numbers. The exit status is the program's own,
 134 when the program is stopped by a trap or `--timeout`, 126 when the file can't be run, and 2 for a wrong command line.
+
+`blood-wasm precompile [--processor x64|arm64] [--has N] program.wasm -o OUT` writes the machine code that `native.load` takes, for
+this machine or another one. `N` is the sum of the extensions of x86-64 it may use, all by default; it is only loaded where the
+processor has the same ones.
 
 A path is opened one part at a time without following links, and links are followed by the runtime, so `..`, absolute paths
 and links can't leave a granted folder, even when another process swaps a folder for a link meanwhile. There are no
