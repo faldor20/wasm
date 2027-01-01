@@ -2,5 +2,5 @@
 /// on it. The command and the spec tests' runner are packages of their own, as a fetched package may not have a `main`.
 Workspace {
     members: ["wasm", "native", "wasi", "cmd", "spec", "fuzz", "bench"]
-    toolchain: "0.0.26"
+    toolchain: "0.0.30"
 }

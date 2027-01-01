@@ -29,7 +29,7 @@ fn on_dir<R>(raw: i32, f: (std.os.DirFd) -> Result<R, std.os.Errno> from { f }) 
         .Err(e) => fail Fault { n: of_system(e.code) }
     }
 }
-fn on_file<R>(raw: i32, f: (mut std.os.Fd) -> Result<R, std.os.Errno> from { f }) -> R fails { Fault } {
+fn on_file<R>(raw: i32, f: (mut std.os.Fd) -> Result<R, std.os.Errno> from { f }) -> R needs { std.os.Libc } fails { Fault } {
     let d = std.os.from_raw(raw)
     let r = f(mut d)
     let _ = std.os.into_raw(move d)

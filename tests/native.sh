@@ -22,7 +22,7 @@ open("build/native/native/checks.blood", "w").write(s)
 runs = "".join(f'    if native.check_{i}() {{ std.sys.Stdio.eprintln("ok: {n}") }} else {{ std.sys.Stdio.eprintln("FAILED: {n}"); failed = 1 }}\n' for i, n in enumerate(names))
 open("build/native/program/main.blood", "w").write(f"namespace program\n\npub fn main() -> u8 needs {{ std.sys.Stdio }} {{\n    let failed: u8 = 0\n    provide {{ std.Unsafe }} {{ provide {{ native.Machine }} {{\n{runs}    }} }}\n    failed\n}}\n")
 open("build/native/program/package.blood", "w").write('Package { name: "program", version: "0.1.0", entry: "program.main", caps: [.Stdio], ffi: Ffi {}, deps: [Dep { name: "native", caps: [], allow_ffi: true }] }\n')
-open("build/native/workspace.blood", "w").write('Workspace { members: ["wasm", "native", "program"], toolchain: "0.0.26" }\n')
+open("build/native/workspace.blood", "w").write('Workspace { members: ["wasm", "native", "program"], toolchain: "0.0.30" }\n')
 P
 cd build/native
 "$blood" build program.main ${TARGET:+--target "$TARGET"} -o program/run
